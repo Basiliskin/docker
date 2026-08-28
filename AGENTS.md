@@ -2,11 +2,13 @@
 
 ## Overview
 
-This repo is **not** one project — it is three independent Docker images that form a
-3D-printing pipeline. Each subdirectory `*-docker/` is its own Docker build context
-containing exactly one Python script, one Dockerfile, and a README. There is no shared
-code, no `requirements.txt`, no test suite, no CI, and no Makefile. There is no Python
-environment on the host; everything runs inside Docker.
+This repo is **not** one project — it is four independent Docker images: three CLI
+tools that form a 3D-printing pipeline, plus a self-hosted HTTP API. The three pipeline
+subdirectories `*-docker/` are each their own Docker build context containing exactly
+one Python script, one Dockerfile, and a README; `stl-repair/` is a FastAPI service
+with a Dockerfile and a pinned `requirements.txt`. There is no shared code between
+projects, no test suite, no CI, and no Makefile. There is no Python environment on the
+host; everything runs inside Docker.
 
 Pipeline (each stage is optional, outputs feed the next):
 
@@ -20,14 +22,19 @@ flat photo/illustration
 Depth-map convention across the first two tools: **brighter = nearer/higher**
 (`-i/--invert` flips it, meaning "dark = near/high").
 
+`stl-repair` sits **alongside** the pipeline (not in the chain): a stateless HTTP API
+that repairs, simplifies, and wall-thickens any STL — including the pipeline's output.
+
 ## Images and commands
 
-Build in each directory (image tag = dir name minus `-docker`):
+Build in each directory (image tag = dir name minus `-docker`; stl-repair's tag is
+`stl-repair-api`):
 
 ```bash
 cd image-to-depth-docker && docker build -t image-to-depth .
 cd depth-to-stl-docker   && docker build -t depth-to-stl .
 cd stl-hollow-docker     && docker build -t stl-hollow .
+cd stl-repair            && docker build -t stl-repair-api .
 ```
 
 Run convention: bind-mount a local `data/` dir to `/data` (the Dockerfile `WORKDIR`),
@@ -39,12 +46,21 @@ docker run --rm -v "$(pwd)/data:/data" depth-to-stl /data/in_depth.png /data/out
 docker run --rm -v "$(pwd)/data:/data" stl-hollow /data/in.stl /data/out.stl -t 0.2 -r
 ```
 
+`stl-repair` is an HTTP service, not a CLI: start it detached and hit port `8011`
+(interactive docs at `/docs`):
+
+```bash
+docker run -d -p 8011:8011 stl-repair-api
+curl -X POST -F "file=@./in.stl" "http://localhost:8011/repair?quality=true" -o repaired.stl
+```
+
 Verify an install without baking data (overrides ENTRYPOINT):
 
 ```bash
 docker run --rm --entrypoint python depth-to-stl -c "import cv2, trimesh, numpy; print('OK')"
 docker run --rm --entrypoint python image-to-depth -c "import torch, transformers; print('OK')"
 docker run --rm --entrypoint python stl-hollow -c "import trimesh, manifold3d; print('OK')"
+docker run --rm --entrypoint python3 stl-repair-api -c "import fastapi, uvicorn, numpy; print('OK')"
 ```
 
 ## Tool-specific gotchas
@@ -102,7 +118,36 @@ docker run --rm --entrypoint python stl-hollow -c "import trimesh, manifold3d; p
 - Prints a final warning to add 2–4mm drainage/vent holes in the slicer before printing —
   don't remove it; it is the intended UX.
 
-## Code conventions (shared across all three scripts)
+### stl-repair (`main.py`)
+
+- **FastAPI HTTP API, not a CLI.** Single `main.py` (~3000 lines): four POST endpoints
+  (`/repair`, `/repair-enhanced`, `/thicken-walls`, `/simplify`) plus `GET /` landing.
+  Blender 3.6 (headless) is the mesh engine: each request generates a Blender Python
+  script and runs `blender --background --python <script>` via `subprocess.run`.
+- Layout differs from the pipeline dirs: `stl-repair/` (no `-docker` suffix), with its
+  own pinned `requirements.txt` (fastapi, uvicorn, python-multipart, numpy) and a
+  Dockerfile on `ubuntu:20.04` + Blender 3.6 with `--platform=linux/amd64` — on Apple
+  Silicon it runs under emulation. No `ENTRYPOINT`; `CMD` is uvicorn `main:app` on
+  port `8011`. Image tag is `stl-repair-api`.
+- **Stateless and fail-safe.** Each request writes to a unique `temp_<uuid>` dir,
+  cleaned up by a `BackgroundTasks` `shutil.rmtree`. No DB, no accounts. If Blender
+  fails or the output is empty/missing, the **original file is returned** as a download
+  (FileResponse named `original_*`). Don't change this behavior.
+- Per-request Blender timeouts: 300 s for `/repair`, `/repair-enhanced`,
+  `/thicken-walls`; 180 s for `/simplify`. `BLENDER_PATH` env var overrides the
+  default `/usr/local/blender`.
+- Blender scripts are f-strings with `{{ }}`-escaped braces — when editing them keep
+  the escaping correct or the generated script breaks.
+- `/repair` takes exactly one of 8 boolean modes (aggressive, remesh, comprehensive,
+  targeted, nuclear, ultra, quality, detail). `/repair-enhanced` iterates non-manifold
+  fixing up to 10 passes and keeps the largest shell. `/thicken-walls` adds material
+  **inward** (outer dimensions stay intact), thickness 0.1–10 mm, 5 methods.
+  `/simplify` reduces to `target_faces` (1000–10M) in `fast` or `quality` mode.
+- README declares the project open source, but **no LICENSE file exists yet**.
+- `docs/readme.md` is scratch/dev notes (docker + curl snippets), not documentation —
+  the real reference is `README.md`.
+
+## Code conventions (shared across the three CLI scripts)
 
 - Module-level one-line helpers: `print_info` → stdout `[INFO]`, `print_warn` →
   stderr `[WARN]`, `print_err` → stderr `[ERROR]`. Success messages use a `✅` emoji.
@@ -114,6 +159,9 @@ docker run --rm --entrypoint python stl-hollow -c "import trimesh, manifold3d; p
   Scripts are executable (`#!/usr/bin/env python3`) and installed to `/usr/local/bin/`.
 - Style: 4-space indent, single blank line between top-level defs, no type-checker
   config, no formatting config. The scripts are lint-free as-is.
+- **`stl-repair` deliberately does not follow these conventions**: it logs with plain
+  `print()` (no `print_info`/`print_warn`/`print_err`), takes options via FastAPI
+  query params (no argparse), and uses no `✅` emoji.
 - Ignore spurious "Pyright" / undefined-variable diagnostics that an LSP may report on
   the `*.md`/`*.gitignore`/`Dockerfile` files at repo root — they are parser noise, not
   real project errors; the Python sources themselves are clean.

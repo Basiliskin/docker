@@ -1,8 +1,9 @@
-# Docker 3D-printing pipeline
+# Docker 3D-Printing Pipeline
 
-Four independent Docker images for turning a flat photo or illustration into a
-hollowed, print-ready STL — plus a self-hosted STL repair API. Each stage is
-optional — run just the piece you need.
+Turn a flat photo or illustration into a hollowed, print-ready STL using
+nothing but Docker. Four self-contained images cover the whole journey —
+three command-line tools and one self-hosted HTTP API. Each stage is
+optional: run just the piece you need.
 
 ```
 flat photo/illustration
@@ -14,6 +15,25 @@ flat photo/illustration
 `stl-repair` sits alongside the pipeline: a self-hosted HTTP API that repairs,
 simplifies, and wall-thickens any STL — including the pipeline's output.
 
+## Highlights
+
+- **image-to-depth** — Depth Anything V2 monocular depth estimation on CPU.
+  The default `small` model is baked into the image, so it works offline;
+  `base`/`large` download on first use. Each inference runs in a forked child
+  process, and an out-of-memory run automatically retries at successively
+  lower resolutions until one fits.
+- **depth-to-stl** — millimetre-accurate relief meshes from grayscale depth
+  maps, with a flat solid base and four side walls. Downscaling uses
+  `INTER_AREA` to avoid ringing spikes, and `-w/--width` controls polygon
+  count so you can tune the STL for your slicer.
+- **stl-hollow** — hollows watertight STLs with a manifold boolean
+  difference, reporting how much material was removed. Wall thickness is
+  validated up front against the model's bounding box, so bad inputs fail
+  with a clear message instead of a broken mesh.
+- **stl-repair** — a stateless HTTP API (FastAPI + Blender headless) that
+  repairs, simplifies, and wall-thickens uploaded STLs. No database, no
+  accounts; if processing fails, the original file is returned untouched.
+
 ## Layout
 
 | Directory | Image | What it does |
@@ -23,8 +43,13 @@ simplifies, and wall-thickens any STL — including the pipeline's output.
 | `stl-hollow-docker/` | `stl-hollow` | Hollowed shell STL to save material |
 | `stl-repair/` | `stl-repair-api` | Self-hosted HTTP API: repair / simplify / thicken STL files (Blender-powered) |
 
-Each directory is its own build context: one Python script, one Dockerfile, and
-a README with the full option reference.
+Each directory is its own build context: one Python script, one Dockerfile,
+and a README with the full option reference.
+
+## Requirements
+
+Docker with a working `docker build` / `docker run` setup. No Python
+environment is needed on the host — everything runs inside containers.
 
 ## Build
 
@@ -37,7 +62,8 @@ cd stl-repair            && docker build -t stl-repair-api .
 
 ## Quick start (full pipeline)
 
-Bind-mount a local `data/` dir to `/data` and use paths **inside** the container:
+Bind-mount a local `data/` dir to `/data` and use paths **inside** the
+container:
 
 ```bash
 # 1. photo/illustration → depth map
@@ -55,8 +81,8 @@ docker run --rm -v "$(pwd)/data:/data" stl-hollow \
 
 ## STL Repair API
 
-A self-hosted, stateless HTTP service (FastAPI + Blender headless) that takes an
-uploaded STL and returns a repaired, simplified, or wall-thickened one. No
+A self-hosted, stateless HTTP service (FastAPI + Blender headless) that takes
+an uploaded STL and returns a repaired, simplified, or wall-thickened one. No
 accounts, no database; if processing fails, the original file is returned.
 
 ```bash
@@ -76,7 +102,8 @@ docker run -d -p 8011:8011 stl-repair-api
 curl -X POST -F "file=@./wolf.stl" "http://localhost:8011/repair?quality=true" -o repaired_wolf.stl
 ```
 
-See `stl-repair/README.md` for the full API reference and rebuild instructions.
+See `stl-repair/README.md` for the full API reference and rebuild
+instructions.
 
 ## Options at a glance
 
@@ -92,8 +119,8 @@ See the README inside each directory for details and tuning tips.
 
 ## Depth-map convention
 
-Across the first two stages, **brighter = nearer/higher**. `-i/--invert` flips it
-(dark = near/high). When piping a depth map from `image-to-depth` into
+Across the first two stages, **brighter = nearer/higher**. `-i/--invert` flips
+it (dark = near/high). When piping a depth map from `image-to-depth` into
 `depth-to-stl`, pass `-s 0` to keep the detail you just generated.
 
 ## Verify an install
@@ -110,7 +137,7 @@ docker run --rm --entrypoint python3 stl-repair-api -c "import fastapi, uvicorn,
 - CPU-only inference in `image-to-depth` takes tens of seconds to minutes per
   image; the default `small` model is baked in so it works offline. `base`/`large`
   download on first use — persist with `-v hf-cache:/root/.cache/huggingface`.
-- Hollowed models need 2-4 mm drainage/vent holes added in the slicer before
+- Hollowed models need 2–4 mm drainage/vent holes added in the slicer before
   printing.
 - `stl-repair-api` is built on `ubuntu:20.04` with Blender 3.6 and targets
   `linux/amd64`; on Apple Silicon it runs under Docker's emulation.
